@@ -14,6 +14,9 @@ test('indítási adat: macOS-en a .app csomag, Windowson az exe, fejlesztői mó
   assert.deepEqual(launchInfo({ platform: 'darwin', execPath: '/Applications/KapuMail.app/Contents/MacOS/KapuMail', isPackaged: true }), { platform: 'darwin', path: '/Applications/KapuMail.app' });
   assert.deepEqual(launchInfo({ platform: 'win32', execPath: 'C:\\Program Files\\KapuMail\\KapuMail.exe', isPackaged: true }), { platform: 'win32', path: 'C:\\Program Files\\KapuMail\\KapuMail.exe' });
   assert.equal(launchInfo({ platform: 'darwin', execPath: '/x/Electron.app/Contents/MacOS/Electron', isPackaged: false }), null);
+  // Linuxon az AppImage fájl kell, nem az ideiglenes /tmp/.mount_* alatti bináris.
+  assert.deepEqual(launchInfo({ platform: 'linux', execPath: '/tmp/.mount_KapuAb/kapumail', isPackaged: true, appImage: '/home/u/Apps/KapuMail-0.2.9-x86_64.AppImage' }), { platform: 'linux', path: '/home/u/Apps/KapuMail-0.2.9-x86_64.AppImage' });
+  assert.deepEqual(launchInfo({ platform: 'linux', execPath: '/opt/KapuMail/kapumail', isPackaged: true, appImage: '' }), { platform: 'linux', path: '/opt/KapuMail/kapumail' });
 });
 
 test('az életjel atomian íródik és visszaolvasható; leálláskor at=0, de az indítási adat megmarad', () => {

@@ -194,7 +194,8 @@ test('NAV-portál: belépés ugyanazzal a KAÜ-lánccal, és a saját adatok kio
   const twin = createGovTwin(accountantScenario());
   const ctx = await navLogin(twin);
   const before = twin.log.length;
-  const r = await N.readOwn(ctx, quiet);
+  // Rögzített nap: a 30 napos adónaptár-szám (calendarCount) különben a valódi órától függ (2026-11-20 után 3 helyett 2).
+  const r = await N.readOwn(ctx, { ...quiet, today: new Date('2026-11-13T09:00:00Z') });
   assert.deepEqual([r.user.name, r.user.taxId.length, r.user.sessionMinutes > 0], ['SZIMULÁTOR KÖNYVELŐ', 10, true]);
   assert.equal(r.profiles.length, 23, 'a lapozott lista minden oldala bejött');
   assert.deepEqual(Object.keys(r.profiles[0]).sort(), ['id', 'kind', 'legal', 'name', 'reliable', 'state', 'stem', 'taxId', 'taxNumber']);

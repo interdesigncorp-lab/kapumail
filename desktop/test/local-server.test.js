@@ -121,6 +121,20 @@ test('pickFreePort: ha a kívánt port foglalt, szabad tartalékportot ad vissza
   }
 });
 
+test('pickFreePort: a más folyamat által a helyettesítő címen (::, pl. Docker) foglalt portot sem adja vissza', async () => {
+  // macOS-en a 127.0.0.1-re kötés ilyenkor sikerül, de a kérések a másik folyamathoz futnak be (élőben: Docker a 8000-esen).
+  const blocker = net.createServer((s) => { s.on('error', () => {}); s.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n'); });
+  await new Promise((r) => blocker.listen(0, '::', r));
+  const busyPort = blocker.address().port;
+  try {
+    const chosen = await pickFreePort('127.0.0.1', busyPort);
+    assert.ok(Number.isInteger(chosen) && chosen > 0);
+    assert.notEqual(chosen, busyPort);
+  } finally {
+    await new Promise((r) => blocker.close(r));
+  }
+});
+
 test('createLocalServer: csomagolt módban írásvédett app-server mellett migrál, seedel és válaszol', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kapu-ls-e2e-'));
   const resDir = path.join(tmp, 'resources');

@@ -7,6 +7,7 @@
 // a meglétét kérdezni és az aktuális 6 jegyű TOTP-kódot lekérni tudja.
 const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, shell, session, Menu, dialog, systemPreferences, powerMonitor, Notification, Tray, nativeImage, nativeTheme, clipboard } = require('electron');
 app.setName('KapuMail');
+if (process.platform === 'win32') app.setAppUserModelId('hu.kapumail.desktop'); // a telepítő parancsikonjának azonosítója (build.appId); enélkül a Windows-értesítések nem a KapuMailhez tartoznak
 const connector = require('./connector');
 const { windowChrome } = require('./window-chrome');
 const { LiveSession, MODES, PARTITION: LIVE_PARTITION } = require('./tarhely-live');
@@ -1055,7 +1056,13 @@ const appUpdater = createUpdater({
   userDataDir: app.getPath('userData'),
   tempDir: app.getPath('temp'),
   downloadsDir: app.getPath('downloads'),
-  openInstaller: p => shell.openPath(p),
+  // Linuxon az xdg-open egy futtatható AppImage-et szerkesztőben nyithatna meg, ezért közvetlenül, leválasztva indítjuk.
+  // A nem helyben cserélhető (pl. írásvédett mappába bontott) tar.gz-telepítésnél a letöltött csomagot a fájlkezelőben mutatjuk.
+  openInstaller: p => (process.platform === 'linux' && /\.tar\.gz$/i.test(p)
+    ? (shell.showItemInFolder(p), Promise.resolve(''))
+    : process.platform === 'linux'
+    ? new Promise((resolve) => { try { require('child_process').spawn(p, [], { detached: true, stdio: 'ignore' }).unref(); resolve(''); } catch (e) { resolve(String(e && e.message || e)); } })
+    : shell.openPath(p)),
   stopServices: async () => { mcpRelay.stop(); localSrv.stop(); },
   quitApp: () => { quitting = true; app.quit(); },
   onState: st => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('updater:state', st); },

@@ -63,6 +63,8 @@ class DesktopAlive
         $argv = match ((string) ($launch['platform'] ?? '')) {
             'darwin' => ['open', '-g', '-a', $path, '--args', '--mcp-hatter'],
             'win32' => ['cmd', '/c', 'start', '', '/b', $path, '--mcp-hatter'], // az üres első argumentum a `start` ablakcíme (a PHP ""-ként adja át)
+            // Linuxon közvetlenül az AppImage indul; a `sh` háttérbe teszi, így a proc_close nem várja meg az app kilépését.
+            'linux' => ['sh', '-c', '"$0" --mcp-hatter >/dev/null 2>&1 &', $path],
             default => null,
         };
         if ($argv === null) {

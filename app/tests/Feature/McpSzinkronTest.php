@@ -141,6 +141,15 @@ class McpSzinkronTest extends TestCase
         $this->assertSame([['open', '-g', '-a', $this->tmp.'/KapuMail.app', '--args', '--mcp-hatter']], $this->launched);
     }
 
+    public function test_linuxon_az_appimage_hatterben_indul(): void
+    {
+        $img = $this->tmp.'/KapuMail-x86_64.AppImage';
+        touch($img);
+        $this->writeAlive(600, path: $img, platform: 'linux');
+        $this->assertTrue(DesktopAlive::launch(DesktopAlive::read())['tried']);
+        $this->assertSame([['sh', '-c', '"$0" --mcp-hatter >/dev/null 2>&1 &', $img]], $this->launched);
+    }
+
     private function as(string $k, string $level): void
     {
         McpAccess::activate(new McpAccess($this->u($k), $level, 'teszt'));

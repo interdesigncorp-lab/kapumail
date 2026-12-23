@@ -6,7 +6,9 @@
 // - Developer ID-val aláírt, írható helyen lévő macOS KapuMail.app esetén ellenőrzi a kódaláírás TeamIdentifier-jét,
 //   mellé készíti elő az új verziót (.KapuMail-<verzió>.app), és kilépéskor / újraindításkor atomikusan kicseréli;
 // - Windows telepítőnél (.exe) vagy nem helyben cserélhető .dmg-nél a Letöltések mappába teszi az ellenőrzött telepítőt,
-//   és az „Újraindítás most” gombra leállítja a helyi szervert, majd megnyitja a telepítőt.
+//   és az „Újraindítás most” gombra leállítja a helyi szervert, majd megnyitja a telepítőt;
+// - Linuxon az AppImage-futás (APPIMAGE változó) az .AppImage csomagot kapja, a kicsomagolt tar.gz-telepítés a
+//   linux.x64Tar csomagot: írható telepítési mappánál mellé bontja ki (.KapuMail-<verzió>), és kilépéskor kicseréli.
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -29,6 +31,18 @@ const SWAP_SCRIPT = [
   'fi',
   'rm -rf "$staged"',
   '[ "$relaunch" = 1 ] && open "$app"',
+  'exit 0',
+].join('\n');
+
+// Linuxos tar.gz-telepítés cseréje: ugyanaz, mint fent, de újraindításkor a mappa `kapumail` binárisát indítja.
+const LINUX_SWAP_SCRIPT = [
+  'pid=$1 app=$2 staged=$3 backup=$4 relaunch=$5',
+  'i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done',
+  'if [ -d "$staged" ] && mv "$app" "$backup"; then',
+  '  if mv "$staged" "$app"; then rm -rf "$backup"; else mv "$backup" "$app"; fi',
+  'fi',
+  'rm -rf "$staged"',
+  '[ "$relaunch" = 1 ] && nohup "$app/kapumail" >/dev/null 2>&1 &',
   'exit 0',
 ].join('\n');
 
@@ -89,7 +103,9 @@ function parseLatestRelease(raw, { allowLocal = false } = {}) {
   const macArm64 = raw.mac && parseArtifact(raw.mac.arm64, '.dmg', allowLocal);
   const macX64 = raw.mac && parseArtifact(raw.mac.x64, '.dmg', allowLocal);
   const winX64 = raw.windows && parseArtifact(raw.windows.x64, '.exe', allowLocal);
-  if (!macArm64 && !macX64 && !winX64) return null;
+  const linuxX64 = raw.linux && parseArtifact(raw.linux.x64, '.appimage', allowLocal);
+  const linuxX64Tar = raw.linux && parseArtifact(raw.linux.x64Tar, '.tar.gz', allowLocal);
+  if (!macArm64 && !macX64 && !winX64 && !linuxX64 && !linuxX64Tar) return null;
 
   return {
     version,
@@ -104,12 +120,25 @@ function parseLatestRelease(raw, { allowLocal = false } = {}) {
     windows: {
       ...(winX64 ? { x64: winX64 } : {}),
     },
+    linux: {
+      ...(linuxX64 ? { x64: linuxX64 } : {}),
+      ...(linuxX64Tar ? { x64Tar: linuxX64Tar } : {}),
+    },
   };
 }
 
-function pickArtifact(latest, { platform = process.platform, arch = process.arch } = {}) {
+/** Linuxon melyik csatornáról fut az app: AppImage (az APPIMAGE változó mutat rá) vagy kicsomagolt tar.gz. */
+function linuxPackageKind(appImage = process.env.APPIMAGE) {
+  return appImage && String(appImage).trim() ? 'appimage' : 'tarball';
+}
+
+function pickArtifact(latest, { platform = process.platform, arch = process.arch, linuxKind = 'appimage' } = {}) {
   if (!latest) return null;
   if (platform === 'win32') return (latest.windows && latest.windows.x64) || null;
+  if (platform === 'linux') {
+    if (arch !== 'x64' || !latest.linux) return null;
+    return (linuxKind === 'tarball' ? latest.linux.x64Tar : latest.linux.x64) || null;
+  }
   if (platform === 'darwin') {
     const m = latest.mac || {};
     return (arch === 'arm64' ? m.arm64 : m.x64) || m.arm64 || m.x64 || null;
@@ -146,7 +175,20 @@ function canReplace(bundle, team, accessFn = p => fs.accessSync(p, fs.constants.
   }
 }
 
-async function detectReplaceable({ platform = process.platform, execPath = process.execPath, execFn = runCmd, accessFn } = {}) {
+/** Kicsomagolt Linux-telepítés mappája, ha a futó bináris a `kapumail` (AppImage-nél nincs ilyen). */
+function linuxInstallDir(execPath, appImage) {
+  if (linuxPackageKind(appImage) !== 'tarball') return null;
+  const p = String(execPath || '');
+  if (!p || path.basename(p) !== 'kapumail') return null;
+  return path.dirname(p);
+}
+
+async function detectReplaceable({ platform = process.platform, execPath = process.execPath, execFn = runCmd, accessFn, appImage = process.env.APPIMAGE } = {}) {
+  if (platform === 'linux') {
+    const dir = linuxInstallDir(execPath, appImage);
+    if (!dir || !fs.existsSync(path.join(dir, 'resources'))) return null;
+    return canReplace(dir, 'linux-tarball', accessFn) ? { bundle: dir, team: null, kind: 'linux-tarball' } : null;
+  }
   if (platform !== 'darwin') return null;
   const bundle = appBundle(execPath);
   if (!bundle) return null;
@@ -186,8 +228,32 @@ async function stageMacUpdate({ dmgPath, bundle, version, team, execFn = runCmd,
   return staged;
 }
 
-function swapAfterExit({ pid = process.pid, bundle, stagedPath, relaunch = false, spawnFn = spawn }) {
-  spawnFn('/bin/sh', ['-c', SWAP_SCRIPT, 'kapumail-update', String(pid), bundle, stagedPath, `${stagedPath}.old`, relaunch ? '1' : '0'], {
+/** A letöltött tar.gz kibontása a telepítési mappa mellé: `<szülő>/.KapuMail-<verzió>`, a VERSION fájl ellenőrzésével. */
+async function stageLinuxUpdate({ tarPath, bundle, version, execFn = runCmd }) {
+  const parent = path.dirname(bundle);
+  const tmp = fs.mkdtempSync(path.join(parent, '.kapumail-update-'));
+  const staged = path.join(parent, `.KapuMail-${version}`);
+  try {
+    await execFn('tar', ['-xzf', tarPath, '-C', tmp, '--no-same-owner']);
+    const top = fs.readdirSync(tmp).filter(n => !n.startsWith('.'));
+    if (top.length !== 1) throw new Error('A frissítőcsomag szerkezete váratlan.');
+    const root = path.join(tmp, top[0]);
+    const bin = path.join(root, 'kapumail');
+    if (!fs.existsSync(bin) || !(fs.statSync(bin).mode & 0o111)) throw new Error('A frissítőcsomagból hiányzik a futtatható kapumail.');
+    if (!fs.existsSync(path.join(root, 'resources', 'app.asar'))) throw new Error('A frissítőcsomagból hiányzik az alkalmazás.');
+    let found = '';
+    try { found = fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(); } catch {}
+    if (found !== version) throw new Error(`A csomag verziója (${found || 'ismeretlen'}) eltér a várt verziótól (${version}).`);
+    fs.rmSync(staged, { recursive: true, force: true });
+    fs.renameSync(root, staged);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  return staged;
+}
+
+function swapAfterExit({ pid = process.pid, bundle, stagedPath, relaunch = false, spawnFn = spawn, platform = process.platform }) {
+  spawnFn('/bin/sh', ['-c', platform === 'linux' ? LINUX_SWAP_SCRIPT : SWAP_SCRIPT, 'kapumail-update', String(pid), bundle, stagedPath, `${stagedPath}.old`, relaunch ? '1' : '0'], {
     detached: true,
     stdio: 'ignore',
   }).unref();
@@ -270,7 +336,9 @@ function createUpdater({
   intervalMs = UPDATE_INTERVAL_MS,
   timeoutMs = FETCH_TIMEOUT_MS,
   replaceablePromise = null,
+  appImage = process.env.APPIMAGE,
   stageFn = stageMacUpdate,
+  stageLinuxFn = stageLinuxUpdate,
   swapFn = swapAfterExit,
   openInstaller = async () => '',
   stopServices = async () => {},
@@ -285,7 +353,9 @@ function createUpdater({
   const url = customUrl ? (isAllowedUrl(customUrl, allowLocal) ? customUrl : null) : (isPackaged ? DEFAULT_UPDATE_URL : null);
 
   let replaceable = null;
-  let replaceableReady = Promise.resolve(replaceablePromise !== null ? replaceablePromise : detectReplaceable({ platform })).then(r => {
+  const linuxKind = linuxPackageKind(appImage);
+  const pick = () => pickArtifact(latest, { platform, arch, linuxKind });
+  let replaceableReady = Promise.resolve(replaceablePromise !== null ? replaceablePromise : detectReplaceable({ platform, appImage })).then(r => {
     replaceable = r || null;
     return replaceable;
   }).catch(() => null);
@@ -307,12 +377,12 @@ function createUpdater({
 
   function state() {
     const enabled = url !== null;
-    const artifact = pickArtifact(latest, { platform, arch });
+    const artifact = pick();
     const available = Boolean(enabled && latest && artifact && compareVersions(latest.version, currentVersion) === 1);
     return {
       current: currentVersion,
       enabled,
-      canInstall: Boolean(replaceable && platform === 'darwin'),
+      canInstall: Boolean(replaceable && (platform === 'darwin' || platform === 'linux')),
       checkedAt,
       failed,
       available,
@@ -398,7 +468,7 @@ function createUpdater({
       if (!s.enabled || s.failed || !s.available || !latest) {
         return { ok: false, error: 'A frissítési kiszolgáló jelenleg nem érhető el.' };
       }
-      const artifact = pickArtifact(latest, { platform, arch });
+      const artifact = pick();
       if (!artifact) return { ok: false, error: 'Ehhez a rendszerhez nem található telepítőcsomag.' };
 
       const version = latest.version;
@@ -412,7 +482,8 @@ function createUpdater({
       }
 
       const fileName = path.basename(new URL(artifact.url).pathname);
-      const targetDir = replaceable && platform === 'darwin' ? (tempDir || downloadsDir) : (downloadsDir || tempDir);
+      const inPlace = Boolean(replaceable && (platform === 'darwin' || platform === 'linux'));
+      const targetDir = inPlace ? (tempDir || downloadsDir) : (downloadsDir || tempDir);
       const destPath = path.join(targetDir, fileName);
 
       let shownPct = -1;
@@ -439,16 +510,18 @@ function createUpdater({
       }
       onWindowProgress(-1);
 
-      if (replaceable && platform === 'darwin') {
+      if (inPlace) {
         emitProgress({ phase: 'verifying', version });
         try {
-          const stagedPath = await stageFn({
-            dmgPath: downloaded,
-            bundle: replaceable.bundle,
-            version,
-            team: replaceable.team,
-            tempDir: tempDir || path.dirname(downloaded),
-          });
+          const stagedPath = platform === 'linux'
+            ? await stageLinuxFn({ tarPath: downloaded, bundle: replaceable.bundle, version })
+            : await stageFn({
+              dmgPath: downloaded,
+              bundle: replaceable.bundle,
+              version,
+              team: replaceable.team,
+              tempDir: tempDir || path.dirname(downloaded),
+            });
           staged = { version, path: stagedPath };
           fs.rmSync(downloaded, { force: true });
           emitProgress({ phase: 'ready', version, mode: 'replace' });
@@ -474,6 +547,10 @@ function createUpdater({
         }
       }
 
+      // Linuxon a letöltött AppImage csak futtathatóvá téve indítható (a böngészős letöltés sem adja meg a jogot).
+      if (platform === 'linux' && /\.appimage$/i.test(downloaded)) {
+        try { fs.chmodSync(downloaded, 0o755); } catch {}
+      }
       pendingInstaller = { version, path: downloaded };
       emitProgress({ phase: 'ready', version, mode: 'installer' });
       return { ok: true, version, mode: 'installer' };
@@ -508,6 +585,7 @@ function createUpdater({
       bundle: replaceable.bundle,
       stagedPath: staged.path,
       relaunch: relaunchOnQuit,
+      platform,
     });
     return true;
   }
@@ -529,15 +607,19 @@ module.exports = {
   UPDATE_INTERVAL_MS,
   START_DELAY_MS,
   SWAP_SCRIPT,
+  LINUX_SWAP_SCRIPT,
   compareVersions,
   isAllowedUrl,
   parseLatestRelease,
   pickArtifact,
+  linuxPackageKind,
+  linuxInstallDir,
   appBundle,
   signingTeam,
   canReplace,
   detectReplaceable,
   stageMacUpdate,
+  stageLinuxUpdate,
   swapAfterExit,
   downloadAndVerify,
   noticeOnce,

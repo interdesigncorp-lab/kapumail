@@ -35,6 +35,9 @@ const SAMPLE_MANIFEST = {
   windows: {
     x64: { url: 'https://kapumail.hu/letoltes/KapuMail-Setup-0.2.0.exe', sha256: VALID_SHA, bytes: 4096 },
   },
+  linux: {
+    x64: { url: 'https://kapumail.hu/letoltes/KapuMail-0.2.0-x86_64.AppImage', sha256: VALID_SHA, bytes: 8192 },
+  },
 };
 
 test('compareVersions és parseLatestRelease: szigorú séma- és origó-ellenőrzés', () => {
@@ -53,12 +56,19 @@ test('compareVersions és parseLatestRelease: szigorú séma- és origó-ellenő
   assert.equal(parsed.version, '0.2.0');
   assert.equal(pickArtifact(parsed, { platform: 'darwin', arch: 'arm64' }).url, 'https://kapumail.hu/letoltes/KapuMail-0.2.0-arm64.dmg');
   assert.equal(pickArtifact(parsed, { platform: 'win32', arch: 'x64' }).url, 'https://kapumail.hu/letoltes/KapuMail-Setup-0.2.0.exe');
+  assert.equal(pickArtifact(parsed, { platform: 'linux', arch: 'x64' }).url, 'https://kapumail.hu/letoltes/KapuMail-0.2.0-x86_64.AppImage');
+  assert.equal(pickArtifact(parsed, { platform: 'linux', arch: 'arm64' }), null);
+  // Linux alatt csak .AppImage kiterjesztésű csomag fogadható el
+  const wrongExt = structuredClone(SAMPLE_MANIFEST);
+  wrongExt.linux.x64.url = 'https://kapumail.hu/letoltes/KapuMail-0.2.0.deb';
+  assert.equal(pickArtifact(parseLatestRelease(wrongExt), { platform: 'linux', arch: 'x64' }), null);
 
   // Idegen domainről érkező telepítő URL elutasítva
   const bad = structuredClone(SAMPLE_MANIFEST);
   bad.mac.arm64.url = 'https://attacker.invalid/KapuMail-0.2.0-arm64.dmg';
   bad.mac.x64 = null;
   bad.windows.x64 = null;
+  bad.linux.x64 = null;
   assert.equal(parseLatestRelease(bad), null);
 });
 

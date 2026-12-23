@@ -1,8 +1,8 @@
 {
   "name": "kapumail",
   "productName": "KapuMail",
-  "version": "0.2.8",
-  "description": "KapuMail asztali keret (Windows, macOS)",
+  "version": "0.2.9",
+  "description": "KapuMail asztali keret (Windows, macOS, Linux)",
   "main": "main.js",
   "private": true,
   "scripts": {
@@ -11,12 +11,15 @@
     "smoke": "electron . --smoke",
     "dist:mac": "electron-builder --mac",
     "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux",
     "release": "node scripts/build-release.js",
     "build:oss": "node scripts/build-release.js --unsigned",
     "icon": "electron scripts/make-icon.js",
     "test": "node --test test/*.test.js",
     "megfigyelo:nav": "node scripts/patch-dev-app.js && electron . --megfigyelo-nav",
-    "megfigyelo:asp": "node scripts/patch-dev-app.js && electron . --megfigyelo-asp"
+    "megfigyelo:asp": "node scripts/patch-dev-app.js && electron . --megfigyelo-asp",
+    "release:linux": "node scripts/build-release.js --linux-only",
+    "release:linux-tar": "node scripts/build-release.js --linux-tar-only"
   },
   "build": {
     "appId": "hu.kapumail.desktop",
@@ -106,7 +109,23 @@
       "artifactName": "KapuMail-Setup-${version}.${ext}",
       "oneClick": false,
       "perMachine": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "packElevateHelper": false,
+      "include": "scripts/win-installer.nsh"
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Office",
+      "executableName": "kapumail",
+      "synopsis": "Ügyfélkapu-, NAV- és ASP-iratok letöltése egy helyen",
+      "artifactName": "KapuMail-${version}-x86_64.${ext}"
     },
     "directories": {
       "output": "dist"

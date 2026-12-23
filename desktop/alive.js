@@ -11,14 +11,16 @@ function aliveFile(paths) {
   return path.join(storage, 'app', 'desktop-alive.json');
 }
 
-/** Hogyan indítható újra az app: macOS-en a .app csomag, Windowson az exe. Fejlesztői módban (nem csomagolt) nincs. */
-function launchInfo({ platform, execPath, isPackaged }) {
+/** Hogyan indítható újra az app: macOS-en a .app csomag, Windowson az exe, Linuxon az AppImage fájl
+ * (futás közben az `APPIMAGE` változó mutat rá; az execPath csak az ideiglenes csatolási pontban él). Fejlesztői módban nincs. */
+function launchInfo({ platform, execPath, isPackaged, appImage = process.env.APPIMAGE }) {
   if (!isPackaged || !execPath) return null;
   if (platform === 'darwin') {
     const i = execPath.indexOf('.app/');
     return i > 0 ? { platform, path: execPath.slice(0, i + 4) } : null;
   }
   if (platform === 'win32') return { platform, path: execPath };
+  if (platform === 'linux') return { platform, path: (appImage && String(appImage).trim()) || execPath };
   return null;
 }
 

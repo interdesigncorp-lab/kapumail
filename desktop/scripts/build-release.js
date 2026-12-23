@@ -9,11 +9,18 @@
 //  5. Felépíti és Developer ID-val aláírja a `KapuMail.app` csomagokat (arm64 és x64), ellenőrzi a beépített PHP/SQLite
 //     futását írásvédett programkönyvtár mellett, majd Apple-notarizálja és tűzi (`stapler`) mindkét `.app`-ot.
 //  6. Becsomagolja, aláírja, notarizálja, tűzi és Gatekeeperrel (`spctl`) ellenőrzi a két `.dmg` lemezképet:
-//       - desktop/dist/KapuMail-0.2.8-arm64.dmg
-//       - desktop/dist/KapuMail-0.2.8-x64.dmg
-//  7. Felépíti a Windows x64 telepítőt Kapu-plüss ikonnal:
-//       - desktop/dist/KapuMail-Setup-0.2.8.exe
-//  8. Frissíti a `marketing/landing/letoltes/` szimlinkeket és kiírja a SHA-256 ellenőrzőösszegeket.
+//       - desktop/dist/KapuMail-0.2.9-arm64.dmg
+//       - desktop/dist/KapuMail-0.2.9-x64.dmg
+//  7. Felépíti és aláírja (Azure Artifact Signing) a Windows x64 telepítőt Kapu-plüss ikonnal:
+//       - desktop/dist/KapuMail-Setup-0.2.9.exe
+//  8. Felépíti a Linux x64 AppImage-et (béta, aláírás nélkül):
+//       - desktop/dist/KapuMail-0.2.9-x86_64.AppImage
+//     és ugyanabból a tartalomból a FUSE nélkül futó, kicsomagolható tarballt (latest.json: linux.x64Tar):
+//       - desktop/dist/KapuMail-0.2.9-linux-x64.tar.gz
+//     Csak ezt a lépést futtatja a `--linux-only` kapcsoló, és a meglévő latest.json-t egészíti ki.
+//     A `--linux-tar-only` kapcsoló a meglévő .stage/linux/linux-unpacked tartalomból csak a tarballt csomagolja
+//     újra (az AppImage és a latest.json linux.x64 bejegyzése változatlan marad).
+//  9. Frissíti a `marketing/landing/letoltes/` szimlinkeket és kiírja a SHA-256 ellenőrzőösszegeket.
 
 const { execFile, execFileSync, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -24,6 +31,9 @@ const { promisify } = require('node:util');
 const { Arch, build, Platform } = require('electron-builder');
 const { createLocalServer } = require('../local-server');
 const { userAgent } = require('../mode');
+
+const winIcon = require('./win-icon.js').default;
+const winSign = require('./win-sign.js');
 
 const execFileAsync = promisify(execFile);
 
@@ -43,8 +53,10 @@ const ELECTRON_BIN = path.join(DESKTOP_DIR, 'node_modules', '.bin', 'electron');
 const PHP_URLS = {
   macArm64: 'https://dl.static-php.dev/static-php-cli/common/php-8.4.23-cli-macos-aarch64.tar.gz',
   macX64: 'https://dl.static-php.dev/static-php-cli/common/php-8.4.23-cli-macos-x86_64.tar.gz',
+  linuxX64: 'https://dl.static-php.dev/static-php-cli/common/php-8.4.23-cli-linux-x86_64.tar.gz',
   winX64: 'https://windows.php.net/downloads/releases/php-8.4.27-1-nts-Win32-vs17-x64.zip',
-  pyEmbedWin: 'https://www.python.org/ftp/python/3.13.2/python-3.13.2-embed-amd64.zip',
+  // Csak a VC-futtatókönyvtárért (vcruntime140*.dll): nem lehet régebbi, mint amivel a PHP készült (14.44).
+  pyEmbedWin: 'https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip',
   cacert: 'https://curl.se/ca/cacert.pem',
 };
 
@@ -98,16 +110,49 @@ function detectMacSigning() {
     throw new Error(`Több Developer ID tanúsítvány található; válassz egyet a KAPUMAIL_MAC_IDENTITY változóval: ${filtered.map((m) => m.team).join(', ')}`);
   }
   const notaryProfile = (process.env.KAPUMAIL_NOTARY_PROFILE || 'kapumail-notary').trim();
+  // Ha van App Store Connect API-kulcs (scripts/release-signing.json → notaryKeyFile), azzal hitelesítünk: a kulcskarika-profillal
+  // szemben zárolt képernyőnél is működik.
+  let notaryArgs = ['--keychain-profile', notaryProfile];
+  const cfgFile = path.join(REPO_DIR, 'scripts', 'release-signing.json');
+  const keyFile = fs.existsSync(cfgFile) && JSON.parse(fs.readFileSync(cfgFile, 'utf8')).notaryKeyFile.replace(/^~/, os.homedir());
+  if (keyFile && fs.existsSync(keyFile)) {
+    const k = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
+    notaryArgs = ['--key', k.key.replace(/^~/, os.homedir()), '--key-id', k.keyId, '--issuer', k.issuer];
+  }
   let notaryOk = false;
   try {
-    execFileSync('xcrun', ['notarytool', 'history', '--keychain-profile', notaryProfile, '--output-format', 'json'], {
+    execFileSync('xcrun', ['notarytool', 'history', ...notaryArgs, '--output-format', 'json'], {
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     notaryOk = true;
   } catch {
     log(`Figyelem: A "${notaryProfile}" notarytool profil nem érhető el a kulcskarikán. Notarizáció kihagyva, Developer ID aláírás aktív.`);
   }
-  return { ...filtered[0], notaryProfile: notaryOk ? notaryProfile : null, unsigned: false };
+  return { ...filtered[0], notaryProfile: notaryOk ? notaryProfile : null, notaryArgs, unsigned: false };
+}
+
+/** Linux x64 statikus PHP (static-php-cli „common”, ugyanaz a kiterjesztéskészlet, mint macOS-en). */
+function prepareLinuxPhp() {
+  const dlDir = path.join(CACHE_DIR, 'downloads');
+  fs.mkdirSync(dlDir, { recursive: true });
+  const caArchive = path.join(dlDir, 'cacert.pem');
+  downloadFile(PHP_URLS.cacert, caArchive);
+  const tarPath = path.join(dlDir, 'php-linux-x64.tar.gz');
+  downloadFile(PHP_URLS.linuxX64, tarPath);
+  const outDir = path.join(CACHE_DIR, 'php', 'linux-x64');
+  const binPath = path.join(outDir, 'php');
+  if (!fs.existsSync(binPath)) {
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.mkdirSync(outDir, { recursive: true });
+    execFileSync('tar', ['-xzf', tarPath, '-C', outDir]);
+  }
+  fs.chmodSync(binPath, 0o755);
+  fs.copyFileSync(caArchive, path.join(outDir, 'cacert.pem'));
+  const kind = execFileSync('file', ['-b', binPath], { encoding: 'utf8' });
+  if (!/ELF 64-bit/.test(kind) || !/x86-64/.test(kind)) {
+    throw new Error(`Váratlan Linux PHP bináris (${binPath}): ${kind.trim()}`);
+  }
+  return outDir;
 }
 
 function preparePhpToolchains() {
@@ -122,7 +167,6 @@ function preparePhpToolchains() {
   };
   seedIfPresent('/tmp/php-mac-check/arm64.tar.gz', path.join(dlDir, 'php-mac-arm64.tar.gz'));
   seedIfPresent('/tmp/php-win-check/official.zip', path.join(dlDir, 'php-win-x64.zip'));
-  seedIfPresent('/tmp/php-win-check/py-embed.zip', path.join(dlDir, 'py-embed-win-x64.zip'));
   seedIfPresent('/tmp/php-mac-check/cacert.pem', path.join(dlDir, 'cacert.pem'));
 
   const caArchive = path.join(dlDir, 'cacert.pem');
@@ -152,7 +196,7 @@ function preparePhpToolchains() {
 
   // Windows x64
   const winZip = path.join(dlDir, 'php-win-x64.zip');
-  const pyZip = path.join(dlDir, 'py-embed-win-x64.zip');
+  const pyZip = path.join(dlDir, path.basename(PHP_URLS.pyEmbedWin));
   downloadFile(PHP_URLS.winX64, winZip);
   downloadFile(PHP_URLS.pyEmbedWin, pyZip);
 
@@ -339,7 +383,7 @@ async function notarizeAndStaple(targetPath, signing) {
     try {
       const res = await execFileAsync('xcrun', [
         'notarytool', 'submit', uploadPath,
-        '--keychain-profile', signing.notaryProfile,
+        ...signing.notaryArgs,
         '--wait',
         '--output-format', 'json',
       ], { maxBuffer: 10 * 1024 * 1024 });
@@ -353,7 +397,7 @@ async function notarizeAndStaple(targetPath, signing) {
       let detail = stdout;
       if (parsed && parsed.id) {
         try {
-          detail = execFileSync('xcrun', ['notarytool', 'log', parsed.id, '--keychain-profile', signing.notaryProfile], { encoding: 'utf8' });
+          detail = execFileSync('xcrun', ['notarytool', 'log', parsed.id, ...signing.notaryArgs], { encoding: 'utf8' });
         } catch {}
       }
       throw new Error(`Az Apple notarizáció elutasította (${label}): ${parsed ? parsed.status : 'ismeretlen'}\n${detail}`);
@@ -478,7 +522,7 @@ async function packMacDmg(archName, appPath, dmgBgPath, signing) {
   return finalDmg;
 }
 
-async function buildWindowsInstaller(winPhpDir, appServerDir) {
+async function buildWindowsInstaller(winPhpDir, appServerDir, signing) {
   log('Windows x64 NSIS telepítő építése (KapuMail-Setup-' + VERSION + '.exe)…');
   await build({
     publish: 'never',
@@ -487,6 +531,15 @@ async function buildWindowsInstaller(winPhpDir, appServerDir) {
     config: {
       ...PKG.build,
       directories: { output: DIST_DIR },
+      afterPack: async (ctx) => {
+        await winIcon(ctx);
+        if (!signing.unsigned) winSign.signFiles(winSign.unsignedBinaries(ctx.appOutDir));
+      },
+      // Az eltávolítót és magát a telepítőt az electron-builder ezen a horgon át íratja alá.
+      win: signing.unsigned ? PKG.build.win : {
+        ...PKG.build.win,
+        signtoolOptions: { signingHashAlgorithms: ['sha256'], sign: async (task) => winSign.signFiles([task.path]) },
+      },
       extraResources: [
         { from: appServerDir, to: 'app-server' },
         { from: winPhpDir, to: 'php' },
@@ -523,6 +576,139 @@ async function buildWindowsInstaller(winPhpDir, appServerDir) {
   return exeInstaller;
 }
 
+async function buildLinuxAppImage(linuxPhpDir, appServerDir) {
+  const fileName = `KapuMail-${VERSION}-x86_64.AppImage`;
+  log(`Linux x64 AppImage építése (${fileName})…`);
+  const outRoot = path.join(STAGE_DIR, 'linux');
+  fs.rmSync(outRoot, { recursive: true, force: true });
+  await build({
+    publish: 'never',
+    projectDir: DESKTOP_DIR,
+    targets: Platform.LINUX.createTarget(['AppImage'], Arch.x64),
+    config: {
+      ...PKG.build,
+      directories: { output: outRoot },
+      extraResources: [
+        { from: appServerDir, to: 'app-server' },
+        { from: linuxPhpDir, to: 'php' },
+      ],
+      linux: { ...PKG.build.linux, icon: ICON_PNG, artifactName: fileName },
+    },
+  });
+  const unpackedRes = path.join(outRoot, 'linux-unpacked', 'resources');
+  for (const rel of ['php/php', 'php/cacert.pem', 'app-server/vendor/autoload.php', 'app-server/artisan']) {
+    if (!fs.existsSync(path.join(unpackedRes, rel))) throw new Error(`Hiányzó Linux csomagelem: ${rel}`);
+  }
+  if (!(fs.statSync(path.join(unpackedRes, 'php', 'php')).mode & 0o111)) {
+    throw new Error('A Linux PHP bináris nem futtatható a csomagban.');
+  }
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const finalPath = path.join(DIST_DIR, fileName);
+  fs.rmSync(finalPath, { force: true });
+  fs.renameSync(path.join(outRoot, fileName), finalPath);
+  fs.chmodSync(finalPath, 0o755);
+  const tarball = packLinuxTarball(path.join(outRoot, 'linux-unpacked'));
+  return { appImage: finalPath, tarball };
+}
+
+/** A Linux-tarball neve és a benne lévő egyetlen felső mappa neve. */
+const linuxTarName = (version = VERSION) => `KapuMail-${version}-linux-x64.tar.gz`;
+const linuxTarTop = (version = VERSION) => `KapuMail-${version}-linux-x64`;
+
+/** A csomagolt app.asar package.json verziója (a tarball tartalmának ellenőrzéséhez). */
+function asarVersion(unpackedDir) {
+  const asar = require('@electron/asar');
+  return JSON.parse(asar.extractFile(path.join(unpackedDir, 'resources', 'app.asar'), 'package.json').toString('utf8')).version;
+}
+
+/**
+ * Linux x64 tarball a `linux-unpacked` tartalomból: egyetlen `KapuMail-<verzió>-linux-x64/` felső mappa, benne a
+ * `kapumail` bináris, a `resources/` (PHP, Laravel-szerver) és egy `VERSION` fájl, amelyet a frissítő ellenőriz.
+ * A tulajdonos root (0/0), macOS-metaadat nélkül, hogy bármely Linux-felhasználó saját jogán bontsa ki.
+ */
+function packLinuxTarball(unpackedDir) {
+  const fileName = linuxTarName();
+  log(`Linux x64 tarball csomagolása (${fileName})…`);
+  for (const rel of ['kapumail', 'resources/app.asar', 'resources/php/php', 'resources/app-server/artisan']) {
+    if (!fs.existsSync(path.join(unpackedDir, rel))) throw new Error(`Hiányzó Linux csomagelem a tarballhoz: ${rel}`);
+  }
+  const found = asarVersion(unpackedDir);
+  if (found !== VERSION) throw new Error(`A linux-unpacked verziója (${found}) eltér a package.json verziójától (${VERSION}).`);
+  for (const bin of ['kapumail', 'chrome_crashpad_handler', 'resources/php/php']) {
+    const p = path.join(unpackedDir, bin);
+    if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+  }
+  fs.writeFileSync(path.join(unpackedDir, 'VERSION'), `${VERSION}\n`);
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  const finalPath = path.join(DIST_DIR, fileName);
+  const tmpPath = `${finalPath}.part`;
+  fs.rmSync(tmpPath, { force: true });
+  const env = { ...process.env, COPYFILE_DISABLE: '1' };
+  execFileSync('tar', [
+    '-czf', tmpPath,
+    '--uid', '0', '--gid', '0', '--uname', 'root', '--gname', 'root',
+    '--no-mac-metadata', '--no-xattrs',
+    '-s', `,^${path.basename(unpackedDir)},${linuxTarTop()},`,
+    '-C', path.dirname(unpackedDir), path.basename(unpackedDir),
+  ], { env, stdio: 'inherit' });
+  // Ellenőrzés: egyetlen felső mappa, benne a futtatható bináris és a VERSION.
+  const list = execFileSync('tar', ['-tvzf', tmpPath], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
+  const names = execFileSync('tar', ['-tzf', tmpPath], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
+  const top = new Set(names.map((n) => n.replace(/^\.\//, '').split('/')[0]));
+  if (top.size !== 1 || !top.has(linuxTarTop())) throw new Error(`A tarball felső mappája váratlan: ${[...top].join(', ')}`);
+  const binLine = list.find((l) => l.endsWith(`${linuxTarTop()}/kapumail`));
+  if (!binLine || !/^-rwx/.test(binLine)) throw new Error('A tarballban a kapumail bináris nem futtatható.');
+  if (!names.includes(`${linuxTarTop()}/VERSION`)) throw new Error('A tarballból hiányzik a VERSION fájl.');
+  if (names.some((n) => n.includes('/._') || n.includes('__MACOSX'))) throw new Error('A tarball macOS-metaadatot tartalmaz.');
+  fs.renameSync(tmpPath, finalPath);
+  return finalPath;
+}
+
+function artifactEntry(f) {
+  const name = path.basename(f);
+  const bytes = fs.statSync(f).size;
+  return { url: `https://kapumail.hu/letoltes/${name}`, sha256: sha256File(f), bytes };
+}
+
+function readLatestForLinux() {
+  const latestJsonPath = path.join(DIST_DIR, 'latest.json');
+  if (!fs.existsSync(latestJsonPath)) throw new Error('Nincs desktop/dist/latest.json: előbb a teljes kiadást kell felépíteni.');
+  const latest = JSON.parse(fs.readFileSync(latestJsonPath, 'utf8'));
+  if (latest.version !== VERSION) throw new Error(`A latest.json verziója (${latest.version}) eltér a package.json verziójától (${VERSION}).`);
+  return { latestJsonPath, latest };
+}
+
+function writeLatestForLinux(latestJsonPath, latest) {
+  fs.writeFileSync(latestJsonPath, JSON.stringify(latest, null, 2) + '\n');
+  const files = fs.readdirSync(DIST_DIR).filter((n) => !n.startsWith('.') && !n.endsWith('.part')).map((n) => path.join(DIST_DIR, n))
+    .filter((f) => fs.statSync(f).isFile());
+  updateLandingLinks(files);
+  for (const [key, label] of [['x64', 'AppImage'], ['x64Tar', 'tarball']]) {
+    const e = latest.linux && latest.linux[key];
+    if (e) log(`Linux ${label}: ${path.basename(new URL(e.url).pathname)} (${(e.bytes / 1048576).toFixed(1)} MB)  SHA-256: ${e.sha256}`);
+  }
+}
+
+/** Csak Linux: AppImage + tarball építése és a meglévő (macOS/Windows) latest.json kiegészítése a linux bejegyzésekkel. */
+async function linuxOnly() {
+  const { latestJsonPath, latest } = readLatestForLinux();
+  const linuxPhp = prepareLinuxPhp();
+  const appServerDir = stageAppServer();
+  const { appImage, tarball } = await buildLinuxAppImage(linuxPhp, appServerDir);
+  latest.linux = { x64: artifactEntry(appImage), x64Tar: artifactEntry(tarball) };
+  writeLatestForLinux(latestJsonPath, latest);
+}
+
+/** Csak a tarball: a már megépített (és kiadott AppImage-be került) linux-unpacked tartalom újracsomagolása. */
+function linuxTarOnly() {
+  const { latestJsonPath, latest } = readLatestForLinux();
+  const unpacked = path.join(STAGE_DIR, 'linux', 'linux-unpacked');
+  if (!fs.existsSync(unpacked)) throw new Error('Nincs .stage/linux/linux-unpacked: futtasd az `npm run release:linux` parancsot.');
+  const tarball = packLinuxTarball(unpacked);
+  latest.linux = { ...(latest.linux || {}), x64Tar: artifactEntry(tarball) };
+  writeLatestForLinux(latestJsonPath, latest);
+}
+
 function sha256File(filePath) {
   const h = crypto.createHash('sha256');
   h.update(fs.readFileSync(filePath));
@@ -555,6 +741,8 @@ function cleanOldDistArtifacts() {
     `KapuMail-${VERSION}-arm64.dmg`,
     `KapuMail-${VERSION}-x64.dmg`,
     `KapuMail-Setup-${VERSION}.exe`,
+    `KapuMail-${VERSION}-x86_64.AppImage`,
+    linuxTarName(),
     'latest.json',
   ]);
   for (const name of fs.readdirSync(DIST_DIR)) {
@@ -565,6 +753,11 @@ function cleanOldDistArtifacts() {
 }
 
 async function main() {
+  if (process.argv.includes('--linux-tar-only')) return linuxTarOnly();
+  if (process.argv.includes('--linux-only')) {
+    if (process.argv.includes('--unsigned')) process.env.KAPUMAIL_OFFICIAL_BUILD = '0';
+    return linuxOnly();
+  }
   const isUnsigned = process.argv.includes('--unsigned') || process.env.KAPUMAIL_OFFICIAL_BUILD === '0';
   if (isUnsigned) {
     process.env.KAPUMAIL_OFFICIAL_BUILD = '0';
@@ -578,6 +771,7 @@ async function main() {
     log('Közösségi / aláírásmentes építési mód (--unsigned)');
   } else {
     log(`macOS aláírás: ${signing.identity} (notary profil: ${signing.notaryProfile})`);
+    winSign.signingToken(); // lejárt `az login` esetén itt álljon meg, ne a macOS-építés után
   }
 
   const phpDirs = preparePhpToolchains();
@@ -637,7 +831,7 @@ async function main() {
     (signing.unsigned || !signing.notaryProfile) ? Promise.resolve(null) : notarizeAndStaple(x64Dmg, signing),
     (repackDmgOnly && fs.existsSync(existingWinExe))
       ? Promise.resolve(existingWinExe)
-      : buildWindowsInstaller(phpDirs.winX64, appServerDir),
+      : buildWindowsInstaller(phpDirs.winX64, appServerDir, signing),
   ]);
 
   if (!signing.unsigned && signing.notaryProfile) {
@@ -645,8 +839,10 @@ async function main() {
     execFileSync('spctl', ['--assess', '--type', 'open', '--context', 'context:primary-signature', '--verbose=2', x64Dmg], { stdio: 'inherit' });
   }
 
+  const { appImage: linuxAppImage, tarball: linuxTarball } = await buildLinuxAppImage(prepareLinuxPhp(), appServerDir);
+
   cleanOldDistArtifacts();
-  const allInstallers = [armDmg, x64Dmg, winExe];
+  const allInstallers = [armDmg, x64Dmg, winExe, linuxAppImage, linuxTarball];
 
   const summary = allInstallers.map((f) => {
     const st = fs.statSync(f);
@@ -674,6 +870,7 @@ async function main() {
     windows: {
       x64: { url: `https://kapumail.hu/letoltes/${winItem.file}`, sha256: winItem.sha256, bytes: winItem.bytes },
     },
+    linux: { x64: artifactEntry(linuxAppImage), x64Tar: artifactEntry(linuxTarball) },
   };
   const latestJsonPath = path.join(DIST_DIR, 'latest.json');
   fs.writeFileSync(latestJsonPath, JSON.stringify(latestManifest, null, 2) + '\n');

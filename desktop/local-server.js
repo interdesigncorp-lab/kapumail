@@ -248,7 +248,20 @@ function tryListenPort(host, port) {
   });
 }
 
+/** Válaszol-e már valaki a címen? macOS-en a 127.0.0.1-re kötés akkor is sikerülhet, ha egy másik folyamat
+ * (pl. Docker) a helyettesítő címen (0.0.0.0 / ::) figyel ugyanazon a porton, és a kérések hozzá futnak be. */
+function portAnswers(host, port, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host, port });
+    const done = (v) => { sock.destroy(); resolve(v); };
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+    sock.setTimeout(timeoutMs, () => done(false));
+  });
+}
+
 async function pickFreePort(host = DEFAULT_HOST, preferred = DEFAULT_PORT) {
+  if (await portAnswers(host, preferred)) return tryListenPort(host, 0);
   const first = await tryListenPort(host, preferred);
   if (first) return first;
   return tryListenPort(host, 0);
